@@ -1,0 +1,126 @@
+# Manual-only synthetic handoff; registering this file does not dispatch it.
+# A run needs separate authorization. This workflow cannot publish packages.
+name: PyPI handoff rehearsal (solo, synthetic only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_head:
+        description: Reviewed full SHA of main containing this rehearsal workflow
+        required: true
+        type: string
+      manifest_sha256:
+        description: SHA-256 of the synthetic fixture manifest (not a release digest)
+        required: true
+        type: string
+      expires_epoch:
+        description: Approved UTC Unix deadline (at most 15 minutes from dispatch)
+        required: true
+        type: string
+      confirm:
+        description: Type handoff-rehearsal-only
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pypi-handoff-rehearsal-1
+  cancel-in-progress: false
+
+env:
+  REHEARSAL_DIR: research/release_qualification/pypi-handoff-rehearsal-1
+  EXPECTED_HEAD: ${{ inputs.expected_head }}
+  REQUESTED_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+  EXPIRES_EPOCH: ${{ inputs.expires_epoch }}
+  CONFIRM_REHEARSAL: ${{ inputs.confirm }}
+
+jobs:
+  prepare:
+    name: Prepare and upload synthetic fixture
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      artifact_id: ${{ steps.handoff.outputs.artifact-id }}
+      artifact_digest: ${{ steps.handoff.outputs.artifact-digest }}
+    steps:
+      - name: Check out workflow-bound fixture sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+
+      - name: Validate dispatch and materialize synthetic fixture
+        shell: bash
+        run: python -I -B "$REHEARSAL_DIR/runner.py.txt" prepare
+
+      - name: Upload exact synthetic packet
+        id: handoff
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pypi-handoff-rehearsal-1-synthetic
+          path: publication/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Record staged artifact before manual approval
+        env:
+          ARTIFACT_ID: ${{ steps.handoff.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.handoff.outputs.artifact-digest }}
+        shell: bash
+        run: python -I -B "$REHEARSAL_DIR/runner.py.txt" stage-receipt
+
+  verify:
+    name: Verify handoff after manual maintainer approval (no publish)
+    runs-on: ubuntu-24.04
+    needs: prepare
+    timeout-minutes: 5
+    environment:
+      name: pypi
+      deployment: false
+    env:
+      ARTIFACT_ID: ${{ needs.prepare.outputs.artifact_id }}
+      ARTIFACT_DIGEST: ${{ needs.prepare.outputs.artifact_digest }}
+    steps:
+      - name: Check out workflow-bound fixture sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Fetch only the pinned PR verifier source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: b5d8518811bdfb3b6f340d22d7f5e58433d0c77f
+          path: pinned-verifier
+          sparse-checkout: /.github/scripts/verify_release_upload.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+
+      - name: Require the exact handoff ID and verifier bytes
+        shell: bash
+        run: python -I -B "$REHEARSAL_DIR/runner.py.txt" pre-download
+
+      - name: Download that artifact from this run only
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.artifact_id }}
+          path: publication/
+          digest-mismatch: error
+
+      - name: Verify the fixture and isolated refusal cases
+        env:
+          REHEARSAL_APPROVAL_SHA256: ${{ secrets.QS_DMSS_REHEARSAL_MANIFEST_SHA256 }}
+        shell: bash
+        run: python -I -B "$REHEARSAL_DIR/runner.py.txt" verify

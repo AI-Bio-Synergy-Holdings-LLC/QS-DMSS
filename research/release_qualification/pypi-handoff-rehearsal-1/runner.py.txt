@@ -1,0 +1,394 @@
+"""Inactive source for a synthetic GitHub Actions handoff. No network clients."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+import zlib
+from pathlib import Path
+
+ROOT = "AI-Bio-Synergy-Holdings-LLC/QS-DMSS"
+MAINTAINER = "SIONSOULSION"
+VALID_REF = "refs/heads/main"
+WORKFLOW_REF = f"{ROOT}/.github/workflows/pypi-handoff-rehearsal.yml@{VALID_REF}"
+VERIFIER = Path("pinned-verifier/.github/scripts/verify_release_upload.py")
+VERIFIER_SHA = "00f6d592027dd5043f025e742670bf06cfd95ae8d0ad2e21edffa9245f5e69ac"
+BASE = Path(__file__).resolve().parent
+PACKET = Path("publication")
+MANIFEST = "qs-dmss-release-manifest.json"
+DIGEST = re.compile(r"[0-9a-f]{64}")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+PROVIDER_ID = re.compile(r"[1-9][0-9]{0,15}")
+MAX_ARCHIVE_BYTES = 16 * 1024
+MAX_PACKET_BYTES = 4096
+MAX_RECEIPT_BYTES = 4096
+
+
+class Refusal(ValueError):
+    """Expected check rejection without revealing approval values."""
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def valid_id(value: str) -> bool:
+    # The pinned download action parses IDs as JavaScript numbers.
+    return PROVIDER_ID.fullmatch(value) is not None and int(value) <= (1 << 53) - 1
+
+
+def deadline() -> None:
+    expiry = os.environ.get("EXPIRES_EPOCH", "")
+    if not re.fullmatch(r"[0-9]{10}", expiry) or not (
+        0 < int(expiry) - time.time() <= 900
+    ):
+        raise Refusal("rehearsal authorization expired or outside the 15-minute window")
+
+
+def dispatch() -> str:
+    fixed = {
+        "GITHUB_REPOSITORY": ROOT,
+        "GITHUB_REF": VALID_REF,
+        "GITHUB_WORKFLOW_REF": WORKFLOW_REF,
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "CONFIRM_REHEARSAL": "handoff-rehearsal-only",
+    }
+    if any(os.environ.get(key) != value for key, value in fixed.items()):
+        raise Refusal("not the authorized manual rehearsal identity or first attempt")
+    head = os.environ.get("EXPECTED_HEAD", "")
+    if not COMMIT.fullmatch(head) or any(
+        os.environ.get(key) != head for key in ("GITHUB_SHA", "GITHUB_WORKFLOW_SHA")
+    ):
+        raise Refusal("workflow or main commit differs from the approved SHA")
+    if any(
+        os.environ.get(key, "").casefold() != MAINTAINER.casefold()
+        for key in ("GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR")
+    ):
+        raise Refusal("dispatch was not made by the bound solo maintainer")
+    deadline()
+    requested = os.environ.get("REQUESTED_MANIFEST_SHA256", "")
+    if not DIGEST.fullmatch(requested):
+        raise Refusal("synthetic dispatch digest must be a lowercase SHA-256")
+    return requested
+
+
+def fixture() -> tuple[str, str, dict[Path, bytes]]:
+    source = json.loads((BASE / "fixtures.json").read_text(encoding="utf-8"))
+    tag, commit = source["tag"], source["source_commit"]
+    if tag != "v9999.0.0" or commit != "1" * 40:
+        raise Refusal("fixture identity must remain synthetic")
+    version = tag[1:]
+    artifacts = {
+        Path(f"dist/qs_dmss-{version}-py3-none-any.whl"): source["wheel_text"].encode(
+            "ascii"
+        ),
+        Path(f"dist/qs_dmss-{version}.tar.gz"): source["sdist_text"].encode("ascii"),
+    }
+    manifest = {
+        "schema_version": 1,
+        "tag": tag,
+        "source_commit": commit,
+        "artifacts": {path.name: sha256(data) for path, data in artifacts.items()},
+    }
+    manifest_bytes = (
+        json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode("ascii")
+        + b"\n"
+    )
+    files = {**artifacts, Path(MANIFEST): manifest_bytes}
+    if sum(map(len, files.values())) > MAX_PACKET_BYTES:
+        raise Refusal("fixture packet exceeds its byte ceiling")
+    return tag, commit, files
+
+
+def stage(files: dict[Path, bytes]) -> None:
+    (PACKET / "dist").mkdir(parents=True)
+    for path, data in files.items():
+        with (PACKET / path).open("xb") as stream:
+            stream.write(data)
+
+
+def handoff_identity() -> tuple[str, str]:
+    artifact_id = os.environ.get("ARTIFACT_ID", "")
+    archive = os.environ.get("ARTIFACT_DIGEST", "").removeprefix("sha256:")
+    if not valid_id(artifact_id) or not DIGEST.fullmatch(archive):
+        raise Refusal("upload did not return one exact artifact ID and archive SHA-256")
+    return artifact_id, archive
+
+
+def handoff() -> None:
+    handoff_identity()
+    if PACKET.exists() or PACKET.is_symlink():
+        raise Refusal("download destination is not fresh")
+    pinned_verifier()
+
+
+def pinned_verifier() -> None:
+    if not VERIFIER.is_file() or VERIFIER.is_symlink():
+        raise Refusal("pinned verifier source is missing or not a regular file")
+    with VERIFIER.open("rb") as stream:
+        data = stream.read(4830)
+    if len(data) != 4829 or not hmac.compare_digest(sha256(data), VERIFIER_SHA):
+        raise Refusal("pinned verifier bytes do not match PR #225")
+
+
+def require_approval(protected: str, requested: str) -> None:
+    if not DIGEST.fullmatch(protected):
+        raise Refusal("protected rehearsal digest missing or malformed")
+    if not hmac.compare_digest(protected, requested):
+        raise Refusal("protected rehearsal digest does not match dispatch")
+
+
+def bound_packet(paths: dict[Path, bytes]) -> None:
+    directories = (PACKET, PACKET / "dist")
+    if any(path.is_symlink() or not path.is_dir() for path in directories):
+        raise Refusal("downloaded packet has invalid container directories")
+    if {path.name for path in PACKET.iterdir()} != {MANIFEST, "dist"}:
+        raise Refusal("downloaded packet has unexpected root membership")
+    if {path.name for path in directories[1].iterdir()} != {
+        path.name for path in paths if path.parent == Path("dist")
+    }:
+        raise Refusal("downloaded packet has unexpected distribution membership")
+    members = [PACKET / path for path in paths]
+    if any(path.is_symlink() or not path.is_file() for path in members):
+        raise Refusal("downloaded packet has a non-regular member")
+    if sum(path.stat().st_size for path in members) > MAX_PACKET_BYTES:
+        raise Refusal("downloaded packet exceeds its byte ceiling")
+
+
+def run_verifier(
+    packet: Path,
+    tag: str,
+    commit: str,
+    approved: str,
+    *,
+    label: str,
+    rejection: str | None = None,
+) -> None:
+    # The digest is synthetic; never print it or pass the environment secret to
+    # the subprocess as an inherited value. Suppress the verifier's raw output.
+    env = {"PATH": os.defpath, "LC_ALL": "C"}
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(VERIFIER.resolve()),
+            "--packet",
+            str(packet.resolve()),
+            "--tag",
+            tag,
+            "--source-commit",
+            commit,
+            "--manifest-sha256",
+            approved,
+        ],
+        env=env,
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    if rejection is None:
+        if result.returncode != 0 or result.stderr:
+            raise Refusal(f"{label}: verifier did not accept")
+        return
+    if (
+        result.returncode != 1
+        or result.stdout
+        or result.stderr != f"Release upload refused: {rejection}\n".encode("ascii")
+    ):
+        raise Refusal(f"{label}: verifier did not reach the exact expected refusal")
+
+
+def verify(
+    tag: str, commit: str, files: dict[Path, bytes], requested: str
+) -> list[str]:
+    pinned_verifier()
+    protected = os.environ.pop("REHEARSAL_APPROVAL_SHA256", "")
+    require_approval(protected, requested)
+    bound_packet(files)
+    run_verifier(PACKET, tag, commit, protected, label="intact packet")
+    cases = ["intact packet verified"]
+    for label, value, reason in (
+        ("missing approval", "", "protected rehearsal digest missing or malformed"),
+        (
+            "wrong approval",
+            "0" * 64,
+            "protected rehearsal digest does not match dispatch",
+        ),
+    ):
+        try:
+            require_approval(value, requested)
+        except Refusal as exc:
+            if str(exc) != reason:
+                raise Refusal(f"{label}: incorrect approval refusal") from None
+        else:
+            raise Refusal(f"{label}: negative approval case unexpectedly passed")
+        cases.append(f"{label} refused")
+
+    for path, data in files.items():
+        if path.suffix in {".whl", ".gz"}:
+            with tempfile.TemporaryDirectory(prefix="handoff-rehearsal-") as temp:
+                copy = Path(temp) / "candidate"
+                shutil.copytree(PACKET, copy)
+                (copy / path).write_bytes(data + b"changed\n")
+                run_verifier(
+                    copy,
+                    tag,
+                    commit,
+                    protected,
+                    label=f"changed {path.suffix} bytes",
+                    rejection=f"artifact SHA-256 does not match the manifest: {path.name}",
+                )
+            cases.append(f"changed {path.suffix} bytes refused")
+
+    mismatch = "manifest tag or source commit does not match the checked-out release"
+    run_verifier(
+        PACKET, "v9999.0.1", commit, protected, label="wrong tag", rejection=mismatch
+    )
+    cases.append("wrong tag refused")
+    run_verifier(
+        PACKET, tag, "2" * 40, protected, label="wrong commit", rejection=mismatch
+    )
+    cases.append("wrong source commit refused")
+    with tempfile.TemporaryDirectory(prefix="handoff-rehearsal-") as temp:
+        copy = Path(temp) / "candidate"
+        shutil.copytree(PACKET, copy)
+        (copy / "dist" / "extra.txt").write_bytes(b"not in the manifest\n")
+        run_verifier(
+            copy,
+            tag,
+            commit,
+            protected,
+            label="extra file",
+            rejection="dist must contain exactly the expected wheel and sdist",
+        )
+    cases.append("extra file refused")
+    return cases
+
+
+def receipt(*, staged: bool, cases: tuple[str, ...] = ()) -> None:
+    deadline()
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    artifact_id, archive = handoff_identity()
+    if not valid_id(run_id):
+        raise Refusal("receipt lacks a valid run ID")
+    stage_name = (
+        "staged, awaiting manual check" if staged else "integrity cases complete"
+    )
+    payload = (
+        f"# Synthetic handoff — {stage_name}\n\n"
+        f"- Run: {run_id}; workflow: {os.environ['GITHUB_WORKFLOW_SHA']}\n"
+        f"- Dispatcher: {MAINTAINER}\n"
+        f"- Artifact: {artifact_id}; upload-reported archive SHA-256: {archive}\n"
+        + "".join(f"- {case}\n" for case in cases)
+        + "- This receipt does not attest manual approval; check GitHub review history.\n"
+    ).encode("utf-8")
+    if len(payload) > MAX_RECEIPT_BYTES:
+        raise Refusal("receipt exceeds its byte ceiling")
+    with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("ab") as stream:
+        if stream.write(payload) != len(payload):
+            raise Refusal("receipt write was incomplete")
+
+
+def inspect_staged(path: Path, expected_archive: str) -> None:
+    """Local pre-approval readback; no GitHub credentials, writes, or extraction."""
+    expected_archive = expected_archive.removeprefix("sha256:")
+    if not DIGEST.fullmatch(expected_archive):
+        raise Refusal("expected the upload-reported archive SHA-256")
+    if path.is_symlink() or not path.is_file():
+        raise Refusal("staged archive must be a regular file")
+    with path.open("rb") as stream:
+        data = stream.read(MAX_ARCHIVE_BYTES + 1)
+    if not data or len(data) > MAX_ARCHIVE_BYTES:
+        raise Refusal("staged archive is empty or exceeds the 16 KiB read cap")
+    actual_archive = sha256(data)
+    if not hmac.compare_digest(actual_archive, expected_archive):
+        raise Refusal("staged archive SHA-256 differs from upload")
+
+    _, _, files = fixture()
+    expected_files = {
+        relative.as_posix(): payload for relative, payload in files.items()
+    }
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        entries = archive.infolist()
+        if (
+            len(entries) != len(expected_files)
+            or {member.orig_filename for member in entries} != expected_files.keys()
+        ):
+            raise Refusal("staged archive membership differs from the three fixtures")
+        for member in entries:
+            expected = expected_files[member.orig_filename]
+            if (
+                member.filename != member.orig_filename
+                or member.is_dir()
+                or stat.S_IFMT(member.external_attr >> 16) not in {0, stat.S_IFREG}
+                or member.flag_bits & 1
+                or member.compress_type
+                not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+                or member.file_size != len(expected)
+            ):
+                raise Refusal("staged archive member has unexpected metadata")
+            with archive.open(member) as stream:
+                content = stream.read(len(expected) + 1)
+            if not hmac.compare_digest(content, expected):
+                raise Refusal("staged archive member differs from the reviewed fixture")
+    print(f"Staged synthetic archive: {len(data)} bytes; SHA-256: {actual_archive}")
+    for name, expected in sorted(expected_files.items()):
+        print(f"{name}: {len(expected)} bytes; SHA-256: {sha256(expected)}")
+
+
+def main() -> None:
+    if len(sys.argv) == 4 and sys.argv[1] == "inspect-staged":
+        inspect_staged(Path(sys.argv[2]), sys.argv[3])
+        return
+    if len(sys.argv) != 2 or sys.argv[1] not in {
+        "prepare",
+        "stage-receipt",
+        "pre-download",
+        "verify",
+    }:
+        raise Refusal("unknown rehearsal step")
+    requested = dispatch()
+    tag, commit, files = fixture()
+    if not hmac.compare_digest(requested, sha256(files[Path(MANIFEST)])):
+        raise Refusal(
+            "dispatch digest does not identify the checked-in synthetic fixture"
+        )
+    if sys.argv[1] == "prepare":
+        stage(files)
+    elif sys.argv[1] == "stage-receipt":
+        receipt(staged=True)
+    elif sys.argv[1] == "pre-download":
+        handoff()
+    else:
+        receipt(staged=False, cases=tuple(verify(tag, commit, files, requested)))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Refusal as exc:
+        raise SystemExit(f"Rehearsal refused: {exc}") from None
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        zipfile.BadZipFile,
+        zlib.error,
+        subprocess.TimeoutExpired,
+    ):
+        raise SystemExit(
+            "Rehearsal incomplete: fixture, host or evidence I/O failure"
+        ) from None
